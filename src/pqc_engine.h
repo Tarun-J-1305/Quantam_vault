@@ -10,6 +10,10 @@ int qv_encrypt_buffer(const uint8_t *plaintext, size_t plaintext_len,
                       const char *pub_key_path,
                       uint8_t **ciphertext_out, size_t *ciphertext_len_out);
 
+int qv_decrypt_buffer(const uint8_t *ciphertext, size_t ciphertext_len,
+                      const char *sec_key_path,
+                      uint8_t **plaintext_out, size_t *plaintext_len_out);
+
 void qv_free_buffer(uint8_t *buffer);
 
 #endif // PQC_ENGINE_H

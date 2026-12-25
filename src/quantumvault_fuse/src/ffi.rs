@@ -12,6 +12,13 @@ extern "C" {
         ciphertext_out: *mut *mut u8,
         ciphertext_len_out: *mut usize,
     ) -> c_int;
+    fn qv_decrypt_buffer(
+        ciphertext: *const u8,
+        ciphertext_len: usize,
+        sec_key_path: *const c_char,
+        plaintext_out: *mut *mut u8,
+        plaintext_len_out: *mut usize,
+    ) -> c_int;
     fn qv_free_buffer(buffer: *mut u8);
 }
 
@@ -53,4 +60,33 @@ pub fn encrypt_bytes(data: &[u8], pub_path: &str) -> Result<Vec<u8>, String> {
     };
 
     Ok(encrypted)
+}
+
+pub fn decrypt_bytes(data: &[u8], sec_path: &str) -> Result<Vec<u8>, String> {
+    let c_sec = CString::new(sec_path).map_err(|e| e.to_string())?;
+    let mut out_ptr: *mut u8 = ptr::null_mut();
+    let mut out_len: usize = 0;
+
+    let res = unsafe {
+        qv_decrypt_buffer(
+            data.as_ptr(),
+            data.len(),
+            c_sec.as_ptr(),
+            &mut out_ptr,
+            &mut out_len,
+        )
+    };
+
+    if res != 0 || out_ptr.is_null() {
+        return Err(format!("qv_decrypt_buffer failed with code {}", res));
+    }
+
+    let decrypted = unsafe {
+        let slice = slice::from_raw_parts(out_ptr, out_len);
+        let vec = slice.to_vec();
+        qv_free_buffer(out_ptr);
+        vec
+    };
+
+    Ok(decrypted)
 }

@@ -24,6 +24,7 @@ struct VirtualFile {
 struct QuantumVaultFS {
     storage_dir: PathBuf,
     pub_key_path: String,
+    sec_key_path: String,
     files: HashMap<u64, VirtualFile>,
     name_to_ino: HashMap<String, u64>,
     next_ino: u64,
@@ -31,6 +32,11 @@ struct QuantumVaultFS {
 
 impl QuantumVaultFS {
     fn new(storage_dir: PathBuf, pub_key_path: String) -> Self {
+        let sec_key_path = if pub_key_path.contains("public") {
+            pub_key_path.replace("public", "secret")
+        } else {
+            pub_key_path.replace("pub", "sec")
+        };
         let mut files = HashMap::new();
         let mut name_to_ino = HashMap::new();
 
@@ -50,6 +56,7 @@ impl QuantumVaultFS {
         Self {
             storage_dir,
             pub_key_path,
+            sec_key_path,
             files,
             name_to_ino,
             next_ino: 3,
@@ -292,9 +299,33 @@ impl Filesystem for QuantumVaultFS {
             } else {
                 reply.data(&[]);
             }
-        } else if self.files.contains_key(&ino) {
-            // Transparent decryption on read() will be implemented in Week 3
-            reply.data(&[]);
+        } else if let Some(file) = self.files.get(&ino) {
+            let backing_path = self.storage_dir.join(format!("{}.qvault", file.name));
+            println!(
+                "[FUSE] Intercepted read() on '{}' -> Decrypting via CRYSTALS-Kyber...",
+                file.name
+            );
+            match fs::read(&backing_path) {
+                Ok(ciphertext) => match ffi::decrypt_bytes(&ciphertext, &self.sec_key_path) {
+                    Ok(plaintext) => {
+                        let start = offset as usize;
+                        if start < plaintext.len() {
+                            let end = (start + _size as usize).min(plaintext.len());
+                            reply.data(&plaintext[start..end]);
+                        } else {
+                            reply.data(&[]);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[ERROR] Kyber decryption failed: {}", e);
+                        reply.error(EIO);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("[ERROR] Failed to read encrypted vault file: {}", e);
+                    reply.error(EIO);
+                }
+            }
         } else {
             reply.error(ENOENT);
         }

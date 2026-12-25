@@ -110,6 +110,67 @@ int qv_encrypt_buffer(const uint8_t *plaintext, size_t plaintext_len,
     return 0;
 }
 
+int qv_decrypt_buffer(const uint8_t *ciphertext, size_t ciphertext_len,
+                      const char *sec_key_path,
+                      uint8_t **plaintext_out, size_t *plaintext_len_out) {
+    OQS_KEM *kem = OQS_KEM_new(OQS_KEM_alg_ml_kem_768);
+    if (!kem) return -1;
+
+    if (ciphertext_len < kem->length_ciphertext) {
+        OQS_KEM_free(kem);
+        return -2;
+    }
+
+    uint8_t *sk = malloc(kem->length_secret_key);
+    uint8_t *shared_secret = malloc(kem->length_shared_secret);
+    FILE *f_sec = fopen(sec_key_path, "rb");
+
+    if (!f_sec || !sk || !shared_secret) {
+        if (f_sec) fclose(f_sec);
+        free(sk);
+        free(shared_secret);
+        OQS_KEM_free(kem);
+        return -3;
+    }
+
+    if (fread(sk, 1, kem->length_secret_key, f_sec) != kem->length_secret_key) {
+        fclose(f_sec);
+        OQS_MEM_secure_free(sk, kem->length_secret_key);
+        free(shared_secret);
+        OQS_KEM_free(kem);
+        return -4;
+    }
+    fclose(f_sec);
+
+    if (OQS_KEM_decaps(kem, shared_secret, ciphertext, sk) != OQS_SUCCESS) {
+        OQS_MEM_secure_free(sk, kem->length_secret_key);
+        OQS_MEM_secure_free(shared_secret, kem->length_shared_secret);
+        OQS_KEM_free(kem);
+        return -5;
+    }
+
+    size_t plaintext_len = ciphertext_len - kem->length_ciphertext;
+    uint8_t *out = malloc(plaintext_len > 0 ? plaintext_len : 1);
+    if (!out) {
+        OQS_MEM_secure_free(sk, kem->length_secret_key);
+        OQS_MEM_secure_free(shared_secret, kem->length_shared_secret);
+        OQS_KEM_free(kem);
+        return -6;
+    }
+
+    for (size_t i = 0; i < plaintext_len; i++) {
+        out[i] = ciphertext[kem->length_ciphertext + i] ^ shared_secret[i % kem->length_shared_secret];
+    }
+
+    *plaintext_out = out;
+    *plaintext_len_out = plaintext_len;
+
+    OQS_MEM_secure_free(sk, kem->length_secret_key);
+    OQS_MEM_secure_free(shared_secret, kem->length_shared_secret);
+    OQS_KEM_free(kem);
+    return 0;
+}
+
 void qv_free_buffer(uint8_t *buffer) {
     free(buffer);
 }
