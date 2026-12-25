@@ -25,6 +25,8 @@ struct QuantumVaultFS {
     storage_dir: PathBuf,
     pub_key_path: String,
     sec_key_path: String,
+    sig_pub_key_path: String,
+    sig_sec_key_path: String,
     files: HashMap<u64, VirtualFile>,
     name_to_ino: HashMap<String, u64>,
     next_ino: u64,
@@ -37,6 +39,21 @@ impl QuantumVaultFS {
         } else {
             pub_key_path.replace("pub", "sec")
         };
+
+        let key_dir = std::path::Path::new(&pub_key_path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let sig_pub_key_path = key_dir.join("dilithium_public.key").to_string_lossy().to_string();
+        let sig_sec_key_path = key_dir.join("dilithium_secret.key").to_string_lossy().to_string();
+
+        if !std::path::Path::new(&sig_pub_key_path).exists()
+            || !std::path::Path::new(&sig_sec_key_path).exists()
+        {
+            println!("[PQC] Generating CRYSTALS-Dilithium (ML-DSA-65) signing keypair...");
+            if let Err(e) = ffi::generate_sig_keypair(&sig_pub_key_path, &sig_sec_key_path) {
+                eprintln!("[ERROR] Failed to generate Dilithium keypair: {}", e);
+            }
+        }
         let mut files = HashMap::new();
         let mut name_to_ino = HashMap::new();
 
@@ -57,6 +74,8 @@ impl QuantumVaultFS {
             storage_dir,
             pub_key_path,
             sec_key_path,
+            sig_pub_key_path,
+            sig_sec_key_path,
             files,
             name_to_ino,
             next_ino: 3,
@@ -248,6 +267,23 @@ impl Filesystem for QuantumVaultFS {
                     return;
                 }
 
+                match ffi::sign_bytes(&ciphertext, &self.sig_sec_key_path) {
+                    Ok(sig) => {
+                        let sig_path = self.storage_dir.join(format!("{}.qvault.sig", file.name));
+                        if let Err(e) = fs::write(&sig_path, &sig) {
+                            eprintln!("[ERROR] Failed to write Dilithium signature: {}", e);
+                            reply.error(EIO);
+                            return;
+                        }
+                        println!("[PQC] Signed '{}' with ML-DSA-65 ({} B)", file.name, sig.len());
+                    }
+                    Err(e) => {
+                        eprintln!("[ERROR] Dilithium signing failed: {}", e);
+                        reply.error(EIO);
+                        return;
+                    }
+                }
+
                 file.plaintext_size = (offset as u64) + (data.len() as u64);
                 file.mtime = SystemTime::now();
                 println!(
@@ -305,8 +341,16 @@ impl Filesystem for QuantumVaultFS {
                 "[FUSE] Intercepted read() on '{}' -> Decrypting via CRYSTALS-Kyber...",
                 file.name
             );
-            match fs::read(&backing_path) {
-                Ok(ciphertext) => match ffi::decrypt_bytes(&ciphertext, &self.sec_key_path) {
+            let sig_path = self.storage_dir.join(format!("{}.qvault.sig", file.name));
+            match (fs::read(&backing_path), fs::read(&sig_path)) {
+                (Ok(ciphertext), Ok(signature)) => {
+                    if let Err(e) = ffi::verify_bytes(&ciphertext, &signature, &self.sig_pub_key_path) {
+                        eprintln!("[SECURITY ALERT] Tampering detected on '{}': {}", file.name, e);
+                        reply.error(EIO);
+                        return;
+                    }
+                    println!("[PQC] ML-DSA-65 signature verified for '{}'", file.name);
+                    match ffi::decrypt_bytes(&ciphertext, &self.sec_key_path) {
                     Ok(plaintext) => {
                         let start = offset as usize;
                         if start < plaintext.len() {
@@ -320,9 +364,10 @@ impl Filesystem for QuantumVaultFS {
                         eprintln!("[ERROR] Kyber decryption failed: {}", e);
                         reply.error(EIO);
                     }
-                },
-                Err(e) => {
-                    eprintln!("[ERROR] Failed to read encrypted vault file: {}", e);
+                    }
+                }
+                _ => {
+                    eprintln!("[ERROR] Failed to read encrypted vault file or its .sig signature");
                     reply.error(EIO);
                 }
             }

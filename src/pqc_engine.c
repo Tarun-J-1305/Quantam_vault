@@ -4,6 +4,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+static OQS_SIG *qv_new_sig(void) {
+    OQS_SIG *sig = OQS_SIG_new("ML-DSA-65");
+    if (!sig) sig = OQS_SIG_new("Dilithium3");
+    return sig;
+}
+
 int qv_generate_keypair(const char *pub_key_path, const char *sec_key_path) {
     OQS_KEM *kem = OQS_KEM_new(OQS_KEM_alg_ml_kem_768);
     if (!kem) return -1;
@@ -84,7 +90,6 @@ int qv_encrypt_buffer(const uint8_t *plaintext, size_t plaintext_len,
         return -4;
     }
 
-    // Output format: [KEM Ciphertext (1088 bytes)] + [Encrypted Payload (plaintext_len bytes)]
     size_t total_len = kem->length_ciphertext + plaintext_len;
     uint8_t *out = malloc(total_len);
     if (!out) {
@@ -169,6 +174,121 @@ int qv_decrypt_buffer(const uint8_t *ciphertext, size_t ciphertext_len,
     OQS_MEM_secure_free(shared_secret, kem->length_shared_secret);
     OQS_KEM_free(kem);
     return 0;
+}
+
+int qv_generate_sig_keypair(const char *pub_key_path, const char *sec_key_path) {
+    OQS_SIG *sig = qv_new_sig();
+    if (!sig) return -1;
+
+    uint8_t *pk = malloc(sig->length_public_key);
+    uint8_t *sk = malloc(sig->length_secret_key);
+    if (!pk || !sk) {
+        free(pk);
+        free(sk);
+        OQS_SIG_free(sig);
+        return -2;
+    }
+
+    if (OQS_SIG_keypair(sig, pk, sk) != OQS_SUCCESS) {
+        free(pk);
+        OQS_MEM_secure_free(sk, sig->length_secret_key);
+        OQS_SIG_free(sig);
+        return -3;
+    }
+
+    FILE *f_pub = fopen(pub_key_path, "wb");
+    FILE *f_sec = fopen(sec_key_path, "wb");
+    if (!f_pub || !f_sec) {
+        if (f_pub) fclose(f_pub);
+        if (f_sec) fclose(f_sec);
+        free(pk);
+        OQS_MEM_secure_free(sk, sig->length_secret_key);
+        OQS_SIG_free(sig);
+        return -4;
+    }
+
+    fwrite(pk, 1, sig->length_public_key, f_pub);
+    fwrite(sk, 1, sig->length_secret_key, f_sec);
+    fclose(f_pub);
+    fclose(f_sec);
+
+    free(pk);
+    OQS_MEM_secure_free(sk, sig->length_secret_key);
+    OQS_SIG_free(sig);
+    return 0;
+}
+
+int qv_sign_buffer(const uint8_t *data, size_t data_len,
+                   const char *sec_key_path,
+                   uint8_t **sig_out, size_t *sig_len_out) {
+    OQS_SIG *sig = qv_new_sig();
+    if (!sig) return -1;
+
+    uint8_t *sk = malloc(sig->length_secret_key);
+    uint8_t *signature = malloc(sig->length_signature);
+    FILE *f_sec = fopen(sec_key_path, "rb");
+
+    if (!f_sec || !sk || !signature) {
+        if (f_sec) fclose(f_sec);
+        free(sk);
+        free(signature);
+        OQS_SIG_free(sig);
+        return -2;
+    }
+
+    if (fread(sk, 1, sig->length_secret_key, f_sec) != sig->length_secret_key) {
+        fclose(f_sec);
+        OQS_MEM_secure_free(sk, sig->length_secret_key);
+        free(signature);
+        OQS_SIG_free(sig);
+        return -3;
+    }
+    fclose(f_sec);
+
+    size_t sig_len = 0;
+    if (OQS_SIG_sign(sig, signature, &sig_len, data, data_len, sk) != OQS_SUCCESS) {
+        OQS_MEM_secure_free(sk, sig->length_secret_key);
+        free(signature);
+        OQS_SIG_free(sig);
+        return -4;
+    }
+
+    *sig_out = signature;
+    *sig_len_out = sig_len;
+
+    OQS_MEM_secure_free(sk, sig->length_secret_key);
+    OQS_SIG_free(sig);
+    return 0;
+}
+
+int qv_verify_buffer(const uint8_t *data, size_t data_len,
+                     const uint8_t *sig_buf, size_t sig_len,
+                     const char *pub_key_path) {
+    OQS_SIG *sig = qv_new_sig();
+    if (!sig) return -1;
+
+    uint8_t *pk = malloc(sig->length_public_key);
+    FILE *f_pub = fopen(pub_key_path, "rb");
+    if (!f_pub || !pk) {
+        if (f_pub) fclose(f_pub);
+        free(pk);
+        OQS_SIG_free(sig);
+        return -2;
+    }
+
+    if (fread(pk, 1, sig->length_public_key, f_pub) != sig->length_public_key) {
+        fclose(f_pub);
+        free(pk);
+        OQS_SIG_free(sig);
+        return -3;
+    }
+    fclose(f_pub);
+
+    OQS_STATUS status = OQS_SIG_verify(sig, data, data_len, sig_buf, sig_len, pk);
+
+    free(pk);
+    OQS_SIG_free(sig);
+    return (status == OQS_SUCCESS) ? 0 : -4;
 }
 
 void qv_free_buffer(uint8_t *buffer) {
